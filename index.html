@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Ma Bibliothèque Numérique</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 850px;
+      margin: 30px auto;
+      padding: 0 16px;
+      background: #f7f8fa;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 18px;
+      margin-bottom: 18px;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.04);
+    }
+    button {
+      background: #1d4ed8;
+      color: #fff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.secondary {
+      background: #374151;
+    }
+    #msg {
+      margin-top: 12px;
+      font-weight: 600;
+      color: #111827;
+    }
+    #pagesContainer {
+      margin-top: 14px;
+      display: none;
+      background: #525659;
+      padding: 16px;
+      border-radius: 6px;
+    }
+    #pagesContainer canvas {
+      display: block;
+      margin: 0 auto 14px auto;
+      max-width: 100%;
+      height: auto !important;
+      background: #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      user-select: none;
+    }
+    @media print {
+      #pagesContainer, #msg {
+        display: none !important;
+      }
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+
+  <div class="card">
+    <h2>Introduction aux Réseaux et Sécurité (PDF)</h2>
+    <p>Prêt numérique : valable <strong>30 secondes</strong> (pour le test) après téléchargement.</p>
+
+    <button id="btnBorrow">Emprunter et télécharger le livre</button>
+    <button id="btnOpenSaved" class="secondary">Lire le livre emprunté</button>
+
+    <label style="margin-left: 8px; font-size: 14px; cursor: pointer; text-decoration: underline;">
+      Ouvrir un fichier .biblio
+      <input type="file" id="fileBiblio" accept=".biblio" hidden />
+    </label>
+
+    <p id="msg"></p>
+  </div>
+
+  <div id="pagesContainer"></div>
+
+  <script>
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+    }
+
+    const SECRET_INTERNE = "cle-interne-biblio-2026";
+    const PDF_SOURCE_URL = "test.pdf";
+    const DUREE_PRET_SEC = 30;
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    let currentExpMs = null;
+    let watchTimer = null;
+
+    function arreterSurveillance() {
+      if (watchTimer) {
+        clearInterval(watchTimer);
+        watchTimer = null;
+      }
+    }
+
+    function viderCanvas() {
+      const container = document.getElementById("pagesContainer");
+      container.querySelectorAll("canvas").forEach((c) => {
+        const ctx = c.getContext("2d");
+        ctx.clearRect(0, 0, c.width, c.height);
+        c.width = 0;
+        c.height = 0;
+      });
+      container.innerHTML = "";
+      container.style.display = "none";
+    }
+
+    function bloquerLecture(message) {
+      arreterSurveillance();
+      viderCanvas();
+      currentExpMs = null;
+      document.getElementById("msg").textContent = message;
+    }
+
+    async function getAesKey(salt) {
+      const base = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(SECRET_INTERNE),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+        base,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    async function empaqueterBinaire(pdfBuffer, dureeSec) {
+      const now = Date.now();
+      const meta = { exp: now + dureeSec * 1000 };
+      const metaBytes = enc.encode(JSON.stringify(meta));
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await getAesKey(salt);
+
+      const cipherBuf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: metaBytes },
+        key,
+        pdfBuffer
+      );
+
+      const totalLen = 4 + metaBytes.length + 16 + 12 + cipherBuf.byteLength;
+      const out = new Uint8Array(totalLen);
+      const view = new DataView(out.buffer);
+
+      view.setUint32(0, metaBytes.length, false);
+      let offset = 4;
+      out.set(metaBytes, offset); offset += metaBytes.length;
+      out.set(salt, offset);      offset += 16;
+      out.set(iv, offset);        offset += 12;
+      out.set(new Uint8Array(cipherBuf), offset);
+
+      return { blob: new Blob([out], { type: "application/octet-stream" }), exp: meta.exp };
+    }
+
+    async function lireBinaire(arrayBuffer) {
+      const bytes = new Uint8Array(arrayBuffer);
+      const view = new DataView(arrayBuffer);
+      const metaLen = view.getUint32(0, false);
+
+      let offset = 4;
+      const metaBytes = bytes.slice(offset, offset + metaLen); offset += metaLen;
+      const salt = bytes.slice(offset, offset + 16);           offset += 16;
+      const iv = bytes.slice(offset, offset + 12);             offset += 12;
+      const cipher = bytes.slice(offset);
+
+      const meta = JSON.parse(dec.decode(metaBytes));
+      if (Date.now() > Number(meta.exp)) {
+        throw new Error("Ce prêt a expiré. Veuillez le renouveler.");
+      }
+
+      const key = await getAesKey(salt);
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: metaBytes },
+        key,
+        cipher
+      );
+
+      return { plainBuffer: plainBuf, exp: Number(meta.exp) };
+    }
+
+    async function sauvegarderHorsLigne(blob) {
+      const cache = await caches.open("biblio-offline-v1");
+      await cache.put("/pret-courant.biblio", new Response(blob));
+    }
+
+    async function chargerHorsLigne() {
+      const cache = await caches.open("biblio-offline-v1");
+      const resp = await cache.match("/pret-courant.biblio");
+      return resp ? await resp.arrayBuffer() : null;
+    }
+
+    async function afficherPdfSurCanvas(plainBuffer, exp) {
+      if (!window.pdfjsLib) {
+        throw new Error("PDF.js n'est pas chargé (vérifiez l'accès aux scripts ou mettez pdf.min.js en local).");
+      }
+
+      bloquerLecture("");
+      currentExpMs = exp;
+
+      const container = document.getElementById("pagesContainer");
+      container.style.display = "block";
+
+      const pdfDoc = await pdfjsLib.getDocument({ data: plainBuffer }).promise;
+      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+        if (!currentExpMs || Date.now() > currentExpMs) {
+          bloquerLecture("Temps écoulé : le PDF est expiré et verrouillé.");
+          return;
+        }
+        const page = await pdfDoc.getPage(pageNum);
+        const viewport = page.getViewport({ scale: 1.35 });
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        container.appendChild(canvas);
+        await page.render({ canvasContext: ctx, viewport }).promise;
+      }
+
+      const majEtat = () => {
+        if (!currentExpMs) return;
+        const restantSec = Math.ceil((currentExpMs - Date.now()) / 1000);
+        if (restantSec <= 0) {
+          bloquerLecture("Temps écoulé (30s) : le PDF est maintenant expiré et verrouillé.");
+        } else {
+          document.getElementById("msg").textContent =
+            "Livre ouvert — expiration dans " + restantSec + " s (" + new Date(currentExpMs).toLocaleTimeString() + ")";
+        }
+      };
+
+      majEtat();
+      watchTimer = setInterval(majEtat, 1000);
+    }
+
+    document.getElementById("btnBorrow").addEventListener("click", async () => {
+      try {
+        const res = await fetch(PDF_SOURCE_URL);
+        if (!res.ok) throw new Error("Impossible de charger " + PDF_SOURCE_URL);
+        const pdfBuf = await res.arrayBuffer();
+
+        const { blob, exp } = await empaqueterBinaire(pdfBuf, DUREE_PRET_SEC);
+        await sauvegarderHorsLigne(blob);
+
+        const dlUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = dlUrl;
+        a.download = "cours_reseaux.biblio";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(dlUrl), 2000);
+
+        document.getElementById("msg").textContent =
+          "Téléchargé ! Valable 30s (jusqu'à " + new Date(exp).toLocaleTimeString() + ").";
+      } catch (e) {
+        bloquerLecture("Erreur : " + e.message);
+      }
+    });
+
+    document.getElementById("btnOpenSaved").addEventListener("click", async () => {
+      try {
+        const buf = await chargerHorsLigne();
+        if (!buf) {
+          bloquerLecture("Aucun livre emprunté en cache. Cliquez d'abord sur Emprunter.");
+          return;
+        }
+        const { plainBuffer, exp } = await lireBinaire(buf);
+        await afficherPdfSurCanvas(plainBuffer, exp);
+      } catch (e) {
+        bloquerLecture(e.message);
+      }
+    });
+
+    document.getElementById("fileBiblio").addEventListener("change", async (ev) => {
+      const file = ev.target.files[0];
+      if (!file) return;
+      try {
+        const { plainBuffer, exp } = await lireBinaire(await file.arrayBuffer());
+        await afficherPdfSurCanvas(plainBuffer, exp);
+      } catch (e) {
+        bloquerLecture(e.message);
+      }
+    });
+  </script>
+</body>
+</html>
